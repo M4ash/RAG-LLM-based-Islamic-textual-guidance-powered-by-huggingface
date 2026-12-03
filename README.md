@@ -69,64 +69,117 @@ DEEPSEEK_API_KEY=sk-your-real-key-here
 
 Leave everything else as-is unless you know you need to change it.
 
-### 3. Download the Qdrant snapshot (~6 GB)
+### 3. Populate the vector database — pick **one** of two paths
 
-The pre-built vector database is hosted on Google Drive (If you do not want to start from scratch and process with the embeddings all over again):
+The `islamic_waqfeya` collection must be populated before the API can answer questions. You have two options:
+
+---
+
+#### 🟢 **Path A — Fast (recommended): Restore the prebuilt snapshot (~6 GB)**
+
+The snapshot is a fully populated Qdrant collection built from thousands of books. Restoring it takes **10–30 minutes** of download + upload.
+
+**1. Download the snapshot:**
 
 > **[⬇️ Download the Qdrant Snapshot (6 GB)](https://drive.google.com/file/d/1eOqffumOp9o2lsQXCnbcIDOQI7bg2cJH/view?usp=drive_link)**
 
-The file will be named something like `islamic_waqfeya-XXXXXXXX.snapshot`.
-You will need to have my permission to download the file.
-
-
-### 4. Start the stack
+**2. Start the stack:**
 
 ```bash
 docker compose up --build
 ```
 
-The first run will:
-- Build the Python image
-- Start Qdrant, Ollama, FastAPI, and Gradio
-- Pull `bge-m3` (~1.2 GB) inside the Ollama container
+The first run pulls `bge-m3` (~1.2 GB) inside the Ollama container. Wait until you see Ollama finish pulling the model.
 
-This takes **5–15 minutes** the first time. Wait until you see Ollama finish pulling the model.
-
-### 5. 🔁 Restart once (required on first launch only)
-
-The `app` service can start before Ollama finishes loading the model. Restart to make sure the API connects cleanly:
+**3. 🔁 Restart once** — the app service may start before Ollama has finished loading the model:
 
 ```bash
 docker compose restart
 ```
 
-> *Why?* Docker's `depends_on` only waits for the container to exist — not for the model to be pulled. On subsequent runs, the model is already cached and this step is unnecessary.
+**4. Upload the snapshot** into Qdrant via the dashboard at **http://localhost:6333/dashboard**:
 
-### 6. Upload the snapshot into Qdrant
+- Click **Collections** → **Upload Snapshot**
+- Select the `.snapshot` file you downloaded
+- **Confirm the collection is named exactly `islamic_waqfeya`** — the app looks it up by that name
 
-Open the Qdrant dashboard: **http://localhost:6333/dashboard**
-
-1. Click **Collections** → **Upload Snapshot**
-2. Select the `.snapshot` file you downloaded
-3. **Confirm the collection is named exactly** `islamic_waqfeya` — this matters, the app looks it up by that name
-
-Alternatively, from the CLI:
+Or from the CLI:
 
 ```bash
 curl -X POST 'http://localhost:6333/collections/islamic_waqfeya/snapshots/upload' \
   -F 'snapshot=@/path/to/islamic_waqfeya.snapshot'
 ```
 
-**Verify the upload succeeded:**
+**5. Verify the upload:**
 
 ```bash
 curl -s http://localhost:6333/collections/islamic_waqfeya | grep -o '"points_count":[0-9]*'
-# Expect: "points_count":<large number>  (typically > 1,000,000)
+# Expect: "points_count":<large number>   (typically > 1,000,000)
 ```
 
-If it shows `"points_count":0`, the snapshot either didn't load or was uploaded under a different collection name.
+If it shows `"points_count":0`, the snapshot did not load or the collection name is wrong.
 
-### 7. Open the apps
+---
+
+#### 🟡 **Path B — Slow: Ingest from scratch**
+
+Use this path if you don't want the snapshot, or want to start with a smaller / custom subset of books.
+
+> ⚠️ **Ingestion is heavy.** Expect **5–10 days on CPU**, or **8–15 hours on a GPU-backed machine**, to ingest the full target library. Do not use this path if you're in a hurry.
+
+**1. Make sure the processed-books log exists as a *file* (not a directory):**
+
+```bash
+touch processed_waqfeya_books.log
+```
+
+> This prevents the classic Docker gotcha where the bind-mount creates a *directory* with the same name, which crashes the ingestion mid-book.
+
+**2. Start the stack:**
+
+```bash
+docker compose up --build
+```
+
+**3. 🔁 Restart once** to ensure Ollama has loaded `bge-m3`:
+
+```bash
+docker compose restart
+```
+
+**4. Run the ingestion command:**
+
+```bash
+docker compose exec app python app_api.py --ingest
+```
+
+This will:
+
+- Connect to Qdrant and **create the `islamic_waqfeya` collection** automatically (empty, 1024-dim)
+- Load the HuggingFace dataset `ieasybooks-org/waqfeya-library`
+- Filter to 12 target categories (`الفرائض`, `الفقه العام`, `الفقه الحنفي`, `التاريخ الإسلامي`, etc.)
+- Download each book's `.docx`, split into paragraphs, embed with `bge-m3`, and add to Qdrant
+- Record each finished book in `processed_waqfeya_books.log` so re-runs are **incremental**
+
+Run it inside the container so it can reach Qdrant and Ollama by their service hostnames. If you'd rather run it outside Docker, use `python ingest.py` after configuring `.env` for local service URLs.
+
+**5. Verify:**
+
+```bash
+curl -s http://localhost:6333/collections/islamic_waqfeya | grep -o '"points_count":[0-9]*'
+```
+
+The count grows with every book. You can stop ingestion (`Ctrl+C`) at any time — already-ingested books are logged and skipped on the next run.
+
+**6. When the collection is populated enough, start the API normally:**
+
+```bash
+docker compose restart app
+```
+
+---
+
+### 4. Open the apps
 
 | Service | URL |
 |---|---|
@@ -153,7 +206,7 @@ All settings are read from `.env` (which Docker Compose loads automatically).
 | `DEEPSEEK_MODEL_FACTUAL` | `deepseek-chat` | LLM used for final answers |
 | `QDRANT_URL` | `http://localhost:6333` | Qdrant server URL |
 | `COLLECTION_NAME` | `islamic_waqfeya` | **Must match the snapshot's collection name** |
-| `PROCESSED_BOOKS_LOG` | `processed_waqfeya_books.log` | Incremental ingestion log|
+| `PROCESSED_BOOKS_LOG` | `processed_waqfeya_books.log` | Incremental ingestion log |
 | `API_URL` | `http://localhost:8000/chat` | Where Gradio sends requests |
 
 > 🔐 **Never commit your real `.env`.** Only `.env.example` should be tracked by git.
@@ -177,9 +230,12 @@ python -m venv .venv
 source .venv/bin/activate       # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-# 4. Restore the snapshot into Qdrant
+# 4a. Either restore the snapshot into Qdrant
 curl -X POST 'http://localhost:6333/collections/islamic_waqfeya/snapshots/upload' \
   -F 'snapshot=@/path/to/islamic_waqfeya.snapshot'
+
+# 4b. Or populate from scratch (hours to days)
+python app_api.py --ingest
 
 # 5. Run the backend and UI in two terminals
 python app_api.py --host 0.0.0.0 --port 8000
@@ -188,27 +244,9 @@ python gradio_api.py
 
 ---
 
-## 📥 Extending the Library (Optional — Advanced)
-
-The snapshot ships with a curated selection. To **add more books** from the HuggingFace [Waqfeya dataset](https://huggingface.co/datasets/ieasybooks-org/waqfeya-library):
-
-```bash
-# Inside the app container
-docker compose exec app python ingest.py
-
-# Or locally
-python ingest.py
-```
-
-The script:
-1. Loads the dataset index
-2. Filters by category (`الفرائض`, `الفقه العام`, `التاريخ الإسلامي`, etc.)
-3. Skips books already listed in `processed_waqfeya_books.log`
-4. Downloads each `.docx`, splits it into paragraphs, and adds them to Qdrant
+## 📥 Notes on Ingestion
 
 ### ⏱️ Time & resource expectations
-
-**Ingestion is heavy.** Do **not** expect to bootstrap from an empty collection this way.
 
 | Setup | Books / hour | Full library |
 |---|---|---|
@@ -216,17 +254,19 @@ The script:
 | GPU (RTX 3090) | ~300–600 | ~8–15 h |
 | Snapshot upload | — | ~10–30 min |
 
-**Use the snapshot as your base.** Ingest only if you want to add new books and store the embeddings in vector database.
+**Use the snapshot as your base.** Ingest only if you want to add books or customize the corpus.
+
+### 📁 Reference implementation
+
+`ingest.py` is a standalone script that mirrors the ingestion logic exposed via `app_api.py --ingest`. It's provided as a **reference / alternative entry point** for anyone who wants to run ingestion without the rest of the API module. The two produce the same Qdrant output — you don't need `ingest.py` if you already use `app_api.py --ingest`.
 
 ### ⚠️ Gotchas before you ingest
 
-1. **Log file must exist first** — Docker will create a *directory* named `processed_waqfeya_books.log` if the host file is missing, silently breaking the script mid-book. Fix:
-   ```bash
-   touch processed_waqfeya_books.log
-   ```
-2. **Collection dimension must match** — if `islamic_waqfeya` was already created with a different embedding model, delete it in the Qdrant dashboard before running.
+1. **Log file must exist as a file** — Docker will create a *directory* named `processed_waqfeya_books.log` if the host file is missing, silently breaking the script mid-book. Fix: `touch processed_waqfeya_books.log` before starting.
+2. **Collection dimension must match** — if `islamic_waqfeya` was already created with a different embedding model, delete it in the Qdrant dashboard before re-ingesting.
 3. **Watch the first book** — if you see `IsADirectoryError` or dimension errors, revisit the two notes above.
-4. **Duplicates on crash** — a run that fails mid-book will re-ingest that book on the next run. Paragraphs from the failed attempt will appear as duplicates until stable point IDs are added.
+4. **Duplicates on crash** — a run that fails mid-book will re-ingest that book on the next run. Paragraphs from the failed attempt may appear as duplicates. Use stable point IDs in a future version if this becomes a problem.
+5. **Category names are brittle** — if the upstream Waqfeya dataset renames a category, it will silently return 0 books for that category. Watch the "Found N total books" line and sanity-check it.
 
 ---
 
@@ -268,11 +308,11 @@ Health/status check.
 
 ```
 .
-├── app_api.py              # FastAPI server + RAG chain
+├── app_api.py              # FastAPI server + RAG chain + ingestion (via --ingest)
 ├── gradio_api.py           # Gradio chat UI
-├── ingest.py               # Standalone ingestion script
-├── config.py               # Shared config loader
-├── vector_store_utils.py   # Shared Qdrant/embedding helpers
+├── ingest.py               # Standalone ingestion script (reference implementation)
+├── config.py               # Shared config loader (used by ingest.py)
+├── vector_store_utils.py   # Shared Qdrant/embedding helpers (used by ingest.py)
 ├── pull_model.sh           # Ollama model bootstrap
 ├── docker-compose.yml
 ├── requirements.txt
@@ -289,10 +329,11 @@ Health/status check.
 |---|---|
 | API says `RAG Chain is not initialized` | Wait for models to load, then check `docker compose logs app` |
 | `Could not connect to Qdrant` | Confirm Qdrant is up: `docker compose ps` |
-| Every answer is *"I am sorry, I could not find…"* | **Snapshot wasn't loaded, or collection name ≠ `islamic_waqfeya`**. Verify with the `points_count` command above |
+| Every answer is *"I am sorry, I could not find…"* | **Collection is empty** — restore the snapshot (Path A) or run ingestion (Path B). Verify with the `points_count` command above |
 | Dimension-mismatch errors on `/chat` | The snapshot was built for `bge-m3` (1024-dim). Don't change `EMBEDDING_MODEL` |
 | Ollama embedding timeout | First run pulls ~1.2 GB. Ensure Docker has ≥ 4 GB RAM |
 | Snapshot upload fails at 6 GB | Use the `curl` CLI instead of the browser UI |
+| `IsADirectoryError` during ingest | `processed_waqfeya_books.log` is a directory. Delete it (`rm -rf processed_waqfeya_books.log`), then `touch processed_waqfeya_books.log` |
 | Gradio: `Could not connect to the API` | The FastAPI service isn't up. Check `docker compose ps` and `docker compose logs app` |
 
 ---
